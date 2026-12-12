@@ -897,16 +897,35 @@ fn docstate_seeded_text_undo_avoids_full_rebuild_and_seeds_empty_container() {
     text.delete_unicode(0, 5).unwrap();
     doc.commit_then_renew();
     doc.advance_text_undo_if_ready(&cid);
+    let after_del = text.get_richtext_value();
+    assert_eq!(text.to_string(), " seeded");
+
     assert!(undo.undo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
+    let after_undo = text.get_richtext_value();
+    assert_eq!(text.to_string(), "hello seeded");
+
     assert!(undo.redo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
+    let after_redo = text.get_richtext_value();
+    assert_eq!(text.to_string(), " seeded");
+
     assert_eq!(doc.text_full_tracker_rebuild_count(), rebuilds_before);
     assert!(doc.text_undo_tracker_is_seeded(&cid));
 
+    // Independent unseeded oracle replaying the exact same steps.
     let oracle = LoroDoc::new_auto_commit();
-    oracle.import(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
-    assert_eq!(text.get_richtext_value(), oracle.get_text("t").get_richtext_value());
+    oracle.set_peer_id(2).unwrap();
+    oracle.import(&snap).unwrap();
+    let oracle_text = oracle.get_text("t");
+    let oracle_undo = UndoManager::new(&oracle);
+    oracle_text.delete_unicode(0, 5).unwrap();
+    oracle.commit_then_renew();
+    assert_eq!(after_del, oracle_text.get_richtext_value());
+    assert!(oracle_undo.undo().unwrap());
+    assert_eq!(after_undo, oracle_text.get_richtext_value());
+    assert!(oracle_undo.redo().unwrap());
+    assert_eq!(after_redo, oracle_text.get_richtext_value());
 
     // Untouched empty container in a non-empty restored doc seeds without a full rebuild.
     let map_doc = LoroDoc::new_auto_commit();
@@ -935,20 +954,32 @@ fn docstate_seeded_text_undo_avoids_full_rebuild_and_seeds_empty_container() {
     empty_text.insert_unicode(0, "seeded empty").unwrap();
     empty_doc.commit_then_renew();
     empty_doc.advance_text_undo_if_ready(&empty_cid);
+    let empty_after_ins = empty_text.get_richtext_value();
+    assert_eq!(empty_text.to_string(), "seeded empty");
+
     assert!(empty_undo.undo().unwrap());
     empty_doc.advance_text_undo_if_ready(&empty_cid);
+    let empty_after_undo = empty_text.get_richtext_value();
+    assert_eq!(empty_text.to_string(), "");
+
     assert!(empty_undo.redo().unwrap());
     empty_doc.advance_text_undo_if_ready(&empty_cid);
+    let empty_after_redo = empty_text.get_richtext_value();
+    assert_eq!(empty_text.to_string(), "seeded empty");
     assert_eq!(empty_doc.text_full_tracker_rebuild_count(), rebuilds_empty);
 
     let empty_oracle = LoroDoc::new_auto_commit();
-    empty_oracle
-        .import(&empty_doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    assert_eq!(
-        empty_text.get_richtext_value(),
-        empty_oracle.get_text("empty_text").get_richtext_value()
-    );
+    empty_oracle.set_peer_id(2).unwrap();
+    empty_oracle.import(&map_snap).unwrap();
+    let eo_text = empty_oracle.get_text("empty_text");
+    let eo_undo = UndoManager::new(&empty_oracle);
+    eo_text.insert_unicode(0, "seeded empty").unwrap();
+    empty_oracle.commit_then_renew();
+    assert_eq!(empty_after_ins, eo_text.get_richtext_value());
+    assert!(eo_undo.undo().unwrap());
+    assert_eq!(empty_after_undo, eo_text.get_richtext_value());
+    assert!(eo_undo.redo().unwrap());
+    assert_eq!(empty_after_redo, eo_text.get_richtext_value());
 }
 
 #[test]
@@ -967,6 +998,7 @@ fn docstate_seeded_text_undo_deletes_pre_v0_multibyte_and_style_anchors() {
         .unwrap();
     t.unmark(2, 4, "bold", PosType::Unicode).unwrap();
     origin.commit_then_renew();
+    assert_eq!(t.to_string(), "hello 😀 café 世界 galaxy");
 
     let snap = origin.export(ExportMode::Snapshot).unwrap();
     let v0 = origin.oplog_vv();
@@ -982,17 +1014,20 @@ fn docstate_seeded_text_undo_deletes_pre_v0_multibyte_and_style_anchors() {
     doc.prepare_text_undo_from_state(&cid);
     assert!(doc.text_undo_tracker_is_seeded(&cid));
 
-    // Delete an interior pre-V0 slice spanning multi-byte chars and style anchors.
-    text.delete_unicode(6, 6).unwrap();
+    // Delete 3..17 ("lo 😀 café 世界 g"), crossing unmark end (4), bold end (5),
+    // italic (6..15), and link start (16).
+    text.delete_unicode(3, 14).unwrap();
     doc.commit_then_renew();
     doc.advance_text_undo_if_ready(&cid);
+    assert_eq!(text.to_string(), "helalaxy");
 
     // Insert multi-byte text and apply a style spanning pre-V0 and post-V0 runs.
-    text.insert_unicode(6, "🦀").unwrap();
-    text.mark(0, 8, "underline", true.into(), PosType::Unicode)
+    text.insert_unicode(3, "🦀").unwrap();
+    text.mark(0, 6, "underline", true.into(), PosType::Unicode)
         .unwrap();
     doc.commit_then_renew();
     doc.advance_text_undo_if_ready(&cid);
+    assert_eq!(text.to_string(), "hel🦀alaxy");
 
     // Concurrent remote edit >= V0 adding styled text.
     let remote_t = origin.get_text("r");
@@ -1001,38 +1036,57 @@ fn docstate_seeded_text_undo_deletes_pre_v0_multibyte_and_style_anchors() {
         .mark(0, 3, "bold", true.into(), PosType::Unicode)
         .unwrap();
     origin.commit_then_renew();
-    doc.import(&origin.export(ExportMode::updates(&v0)).unwrap())
-        .unwrap();
+    let remote_upd = origin.export(ExportMode::updates(&v0)).unwrap();
+    doc.import(&remote_upd).unwrap();
     doc.advance_text_undo_if_ready(&cid);
 
-    let assert_matches_oracle = |d: &LoroDoc| {
-        let oracle = LoroDoc::new_auto_commit();
-        oracle.import(&d.export(ExportMode::Snapshot).unwrap()).unwrap();
-        assert_eq!(
-            d.get_text("r").get_richtext_value(),
-            oracle.get_text("r").get_richtext_value()
-        );
-    };
-
-    assert_matches_oracle(&doc);
+    let step0 = (text.to_string(), text.get_richtext_value());
     assert!(undo.undo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
-    assert_matches_oracle(&doc);
+    let step1 = (text.to_string(), text.get_richtext_value());
 
     assert!(undo.undo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
-    assert_matches_oracle(&doc);
+    let step2 = (text.to_string(), text.get_richtext_value());
+    assert_eq!(step2.0, "PRE hello 😀 café 世界 galaxy");
 
     assert!(undo.redo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
-    assert_matches_oracle(&doc);
+    let step3 = (text.to_string(), text.get_richtext_value());
 
     assert!(undo.redo().unwrap());
     doc.advance_text_undo_if_ready(&cid);
-    assert_matches_oracle(&doc);
+    let step4 = (text.to_string(), text.get_richtext_value());
+    assert_ne!(step1.0, step2.0);
+    assert_eq!(step4, step0);
 
     assert_eq!(doc.text_full_tracker_rebuild_count(), rebuilds_before);
     assert!(doc.text_undo_tracker_is_seeded(&cid));
+
+    // Independent unseeded oracle starting from the exact same initial snapshot & peer id.
+    let oracle = LoroDoc::new_auto_commit();
+    oracle.set_peer_id(2).unwrap();
+    oracle.import(&snap).unwrap();
+    let o_text = oracle.get_text("r");
+    let o_undo = UndoManager::new(&oracle);
+    o_text.delete_unicode(3, 14).unwrap();
+    oracle.commit_then_renew();
+    o_text.insert_unicode(3, "🦀").unwrap();
+    o_text
+        .mark(0, 6, "underline", true.into(), PosType::Unicode)
+        .unwrap();
+    oracle.commit_then_renew();
+    oracle.import(&remote_upd).unwrap();
+
+    assert_eq!(step0, (o_text.to_string(), o_text.get_richtext_value()));
+    assert!(o_undo.undo().unwrap());
+    assert_eq!(step1, (o_text.to_string(), o_text.get_richtext_value()));
+    assert!(o_undo.undo().unwrap());
+    assert_eq!(step2, (o_text.to_string(), o_text.get_richtext_value()));
+    assert!(o_undo.redo().unwrap());
+    assert_eq!(step3, (o_text.to_string(), o_text.get_richtext_value()));
+    assert!(o_undo.redo().unwrap());
+    assert_eq!(step4, (o_text.to_string(), o_text.get_richtext_value()));
 }
 
 #[test]
@@ -1090,30 +1144,33 @@ fn docstate_seeded_text_undo_soundness_fallback_on_pre_v0_concurrent_op_and_chec
     doc_a.commit_then_renew();
     doc_a.advance_text_undo_if_ready(&cid_a);
     doc_a.import(&stale_upd).unwrap();
+    let a_before_undo = (text_a.to_string(), text_a.get_richtext_value());
 
     assert!(undo_a.undo().unwrap());
     assert_eq!(doc_a.text_full_tracker_rebuild_count(), rebuilds_a + 1);
     assert!(!doc_a.text_undo_tracker_is_seeded(&cid_a));
-
-    let oracle_undo = LoroDoc::new_auto_commit();
-    oracle_undo
-        .import(&doc_a.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    assert_eq!(
-        text_a.get_richtext_value(),
-        oracle_undo.get_text("t").get_richtext_value()
-    );
+    let a_after_undo = (text_a.to_string(), text_a.get_richtext_value());
+    assert_ne!(a_after_undo.0, a_before_undo.0);
 
     assert!(undo_a.redo().unwrap());
-    let oracle_redo = LoroDoc::new_auto_commit();
-    oracle_redo
-        .import(&doc_a.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    assert_eq!(
-        text_a.get_richtext_value(),
-        oracle_redo.get_text("t").get_richtext_value()
-    );
+    let a_after_redo = (text_a.to_string(), text_a.get_richtext_value());
+    assert_eq!(a_after_redo, a_before_undo);
     assert_eq!(doc_a.text_full_tracker_rebuild_count(), rebuilds_a + 1);
+
+    // Independent unseeded oracle for Part A.
+    let oracle_a = LoroDoc::new_auto_commit();
+    oracle_a.set_peer_id(10).unwrap();
+    oracle_a.import(&snap_v0).unwrap();
+    let oa_text = oracle_a.get_text("t");
+    let oa_undo = UndoManager::new(&oracle_a);
+    oa_text.delete_unicode(1, 2).unwrap();
+    oracle_a.commit_then_renew();
+    oracle_a.import(&stale_upd).unwrap();
+    assert_eq!(a_before_undo, (oa_text.to_string(), oa_text.get_richtext_value()));
+    assert!(oa_undo.undo().unwrap());
+    assert_eq!(a_after_undo, (oa_text.to_string(), oa_text.get_richtext_value()));
+    assert!(oa_undo.redo().unwrap());
+    assert_eq!(a_after_redo, (oa_text.to_string(), oa_text.get_richtext_value()));
 
     // Part B: explicit checkout(< V0) drops the seeded tracker and rebuilds once.
     let doc_b = LoroDoc::new_auto_commit();
@@ -1133,9 +1190,7 @@ fn docstate_seeded_text_undo_soundness_fallback_on_pre_v0_concurrent_op_and_chec
     assert!(!doc_b.text_undo_tracker_is_seeded(&cid_b));
 
     let oracle_checkout = LoroDoc::new_auto_commit();
-    oracle_checkout
-        .import(&doc_b.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    oracle_checkout.import(&snap_v0).unwrap();
     oracle_checkout.checkout(&pre_delete_frontiers).unwrap();
     assert_eq!(
         text_b.get_richtext_value(),
