@@ -1560,6 +1560,7 @@ mod snapshot {
                 state_decode_error("Decode richtext state failed: value is not a string")
             })?;
             let mut s = StrSlice::new_from_str(&string);
+            let mut remaining_chars = s.as_str().chars().count();
             let iters = serde_columnar::from_bytes::<EncodedText>(bytes).map_err(|err| {
                 state_decode_error(format!(
                     "Decode richtext state failed: invalid spans: {err}"
@@ -1625,13 +1626,15 @@ mod snapshot {
                         }
 
                         // Text
-                        if s.as_str().chars().count() < len as usize {
+                        let len_usize = len as usize;
+                        if remaining_chars < len_usize {
                             return Err(state_decode_error(
                                 "Decode richtext state failed: text span exceeds value length",
                             ));
                         }
 
-                        let (new, rest) = s.split_at_unicode_pos(len as usize);
+                        let (new, rest) = s.split_at_unicode_pos(len_usize);
+                        remaining_chars -= len_usize;
                         s = rest;
                         RichtextStateChunk::new_text(new.bytes().clone(), id_full)
                     }
