@@ -65,7 +65,9 @@ pub use loro_internal::json::{
 pub use loro_internal::kv_store::{KvStore, MemKvStore};
 pub use loro_internal::loro::CommitOptions;
 pub use loro_internal::loro::DocAnalysis;
-pub use loro_internal::oplog::FrontiersNotIncluded;
+pub use loro_internal::oplog::{
+    FrontiersNotIncluded, InspectedListValues, InspectedOp, InspectedOpContent,
+};
 pub use loro_internal::undo;
 pub use loro_internal::version::{Frontiers, VersionRange, VersionVector, VersionVectorDiff};
 pub use loro_internal::ApplyDiff;
@@ -783,6 +785,22 @@ impl LoroDoc {
         end_vv: &VersionVector,
     ) -> JsonSchema {
         self.doc.export_json_updates(start_vv, end_vv, false)
+    }
+
+    /// Visits every operation in `(start_vv, end_vv]` directly from the OpLog without
+    /// allocating intermediate [`JsonSchema`] trees or copying text insertion strings.
+    ///
+    /// Operations are visited in peer-by-peer change order (not globally sorted by Lamport).
+    /// Returning `Err(e)` from `visitor` stops traversal immediately and propagates `Err(e)`.
+    /// The visitor runs while the OpLog lock is held and must not re-enter methods on `self`.
+    #[inline]
+    pub fn inspect_ops<E>(
+        &self,
+        start_vv: &VersionVector,
+        end_vv: &VersionVector,
+        visitor: impl FnMut(InspectedOp<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.doc.inspect_ops(start_vv, end_vv, visitor)
     }
 
     /// Exports changes within the specified ID span to JSON schema format.

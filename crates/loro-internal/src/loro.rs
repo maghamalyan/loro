@@ -985,6 +985,23 @@ impl LoroDoc {
         })
     }
 
+    /// Visits every operation in `(start_vv, end_vv]` directly from the OpLog without
+    /// allocating intermediate `JsonSchema` trees or copying text insertion strings.
+    ///
+    /// Commits any pending local transaction first (matching [`Self::export_json_updates`]).
+    /// The visitor runs while the OpLog lock is held and must not re-enter methods on `self`.
+    pub fn inspect_ops<E>(
+        &self,
+        start_vv: &VersionVector,
+        end_vv: &VersionVector,
+        visitor: impl FnMut(crate::oplog::InspectedOp<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.with_barrier(|| {
+            let oplog = self.oplog.lock();
+            oplog.inspect_ops(start_vv, end_vv, visitor)
+        })
+    }
+
     pub fn export_json_in_id_span(&self, id_span: IdSpan) -> Vec<JsonChange> {
         let oplog = self.oplog.lock();
         let mut changes = export_json_in_id_span(&oplog, id_span);
@@ -2532,23 +2549,6 @@ impl LoroDoc {
     pub fn free_diff_calculator(&self) {
         *self.diff_calculator.lock() = DiffCalculator::new(true);
         *self.import_diff_calculator.lock().unwrap() = DiffCalculator::new_import();
-    }
-
-    /// Advances the retained text undo tracker without changing document state
-    /// or emitting events. Editors can call this after each commit to spread
-    /// the preparation cost over edits instead of paying it on the first undo.
-    pub fn prepare_text_undo(&self, container: &ContainerID) {
-        self.with_barrier(|| {
-            let oplog = self.oplog.lock();
-            let Some(idx) = self.arena.id_to_idx(container) else {
-                return;
-            };
-            let mut calculator = self.diff_calculator.lock();
-            let (_, calc) = calculator.get_or_create_calc(idx, self.arena.get_depth(idx));
-            if let crate::diff_calc::ContainerDiffCalculator::Richtext(text) = calc {
-                text.prepare_full_tracker(idx, &oplog, oplog.vv());
-            }
-        });
     }
 
     /// Prepares the retained text undo tracker by seeding directly from live

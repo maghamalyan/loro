@@ -1,4 +1,5 @@
 mod change_store;
+mod inspect;
 pub(crate) mod loro_dag;
 mod pending_changes;
 
@@ -34,6 +35,7 @@ use rle::{HasLength, RleVec, Sliceable};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+pub use self::inspect::{InspectedListValues, InspectedOp, InspectedOpContent};
 pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
 pub use change_store::{BlockChangeRef, ChangeStore};
 
