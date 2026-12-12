@@ -164,6 +164,14 @@ impl DiffCalculator {
         self.calculators.get(&container).map(|(_, c)| c)
     }
 
+    #[allow(unused)]
+    pub(crate) fn get_calc_mut(
+        &mut self,
+        container: ContainerIdx,
+    ) -> Option<&mut ContainerDiffCalculator> {
+        self.calculators.get_mut(&container).map(|(_, c)| c)
+    }
+
     /// Calculate the diff between two versions.
     ///
     /// Return the diff and the origin diff mode (it's not the diff mode used by the diff calculator.
@@ -614,7 +622,16 @@ thread_local! {
     /// only; thread-local so concurrently running tests cannot disturb each
     /// other's counts (diff calc runs on the importing thread).
     pub(crate) static IMPORT_TRACKER_REUSE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Counts full-history CRDT tracker rebuilds on the current thread so
+    /// tests (including downstream crates) can assert seeded/incremental paths
+    /// avoid full-history rebuilds.
     pub(crate) static FULL_TRACKER_REBUILD_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// Counts full-history richtext CRDT tracker rebuilds (`RichtextDiffCalculator`).
+    pub(crate) static RICHTEXT_FULL_TRACKER_REBUILD_COUNT: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
 
@@ -675,6 +692,18 @@ fn replay_container_ops_since(
     target: &VersionVector,
     visitor: &mut dyn RebuildOpVisitor,
 ) {
+    let completed = replay_container_ops_since_checked(idx, oplog, since, target, None, visitor);
+    debug_assert!(completed);
+}
+
+fn replay_container_ops_since_checked(
+    idx: ContainerIdx,
+    oplog: &OpLog,
+    since: &VersionVector,
+    target: &VersionVector,
+    seed_vv: Option<&VersionVector>,
+    visitor: &mut dyn RebuildOpVisitor,
+) -> bool {
     let from_frontiers = oplog.dag.vv_to_frontiers(since);
     let target_frontiers = oplog.dag.vv_to_frontiers(target);
     let (_, iter) =
@@ -712,9 +741,13 @@ fn replay_container_ops_since(
 
             let vv = &mut vv.borrow_mut();
             vv.extend_to_include_end_id(ID::new(change.peer(), op.counter));
+            if seed_vv.is_some_and(|s| !vv.includes_vv(s)) {
+                return false;
+            }
             visitor.visit(vv, RichOp::new_by_change(&change, op));
         }
     }
+    true
 }
 
 #[derive(Debug)]
@@ -997,7 +1030,6 @@ impl DiffCalculatorTrait for ListDiffCalculator {
             has_retreat || !base_is_trustworthy
         };
         let diff_items = if should_rebuild {
-            #[cfg(test)]
             FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
             let mut merged = info.from_vv.clone();
             merged.merge(info.to_vv);
@@ -1139,6 +1171,11 @@ struct FullRichtextTracker {
     tracker: RichtextTracker,
     styles: Vec<(StyleOp, usize)>,
     covered: VersionVector,
+    /// Empty when built from full history `0..covered`. Non-empty when seeded
+    /// directly from live `DocState` (`RichtextState`) at `seed_vv`, which has
+    /// all live characters' real `IdFull`s & live style anchors but lacks
+    /// pre-`seed_vv` tombstones.
+    seed_vv: VersionVector,
 }
 
 #[derive(Debug)]
@@ -1172,6 +1209,37 @@ impl RichtextDiffCalculator {
         }
     }
 
+    pub(crate) fn has_full_tracker(&self) -> bool {
+        self.full.is_some()
+    }
+
+    pub(crate) fn is_full_tracker_seeded(&self) -> bool {
+        self.full.as_ref().is_some_and(|f| !f.seed_vv.is_empty())
+    }
+
+    pub(crate) fn seed_full_tracker_from_state(
+        &mut self,
+        state: Option<&crate::state::RichtextState>,
+        vv: &VersionVector,
+    ) {
+        if self.full.is_some() {
+            return;
+        }
+        let mut tracker = RichtextTracker::new_empty();
+        let mut styles = Vec::new();
+        Self::seed_tracker_from_chunks(&mut tracker, &mut styles, vv, |cb| {
+            if let Some(state) = state {
+                state.iter_raw(cb);
+            }
+        });
+        self.full = Some(Box::new(FullRichtextTracker {
+            tracker,
+            styles,
+            covered: vv.clone(),
+            seed_vv: vv.clone(),
+        }));
+    }
+
     pub(crate) fn prepare_full_tracker(
         &mut self,
         idx: ContainerIdx,
@@ -1193,47 +1261,60 @@ impl RichtextDiffCalculator {
         if !oplog.shallow_since_vv().is_empty() {
             *cache = None;
         }
-        let full = cache.get_or_insert_with(|| {
-            #[cfg(test)]
-            FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
-            let (tracker, styles) = Self::build_full_crdt_tracker(idx, oplog, merged);
-            Box::new(FullRichtextTracker {
-                tracker,
-                styles,
-                covered: merged.clone(),
-            })
-        });
-        if !full.covered.includes_vv(merged) {
-            let mut target = full.covered.clone();
-            target.merge(merged);
-            struct Extend<'a> {
-                oplog: &'a OpLog,
-                tracker: &'a mut RichtextTracker,
-                styles: &'a mut Vec<(StyleOp, usize)>,
-            }
-            impl RebuildOpVisitor for Extend<'_> {
-                fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>) {
-                    self.tracker.checkout(vv);
-                    RichtextDiffCalculator::apply_crdt_op_to_tracker(
-                        self.oplog,
-                        self.tracker,
-                        self.styles,
-                        op,
-                    );
+        let mut rebuild_target = merged.clone();
+        if let Some(full) = cache.as_mut() {
+            if !full.seed_vv.is_empty() && !merged.includes_vv(&full.seed_vv) {
+                *cache = None;
+            } else if !full.covered.includes_vv(merged) {
+                let mut target = full.covered.clone();
+                target.merge(merged);
+                struct Extend<'a> {
+                    oplog: &'a OpLog,
+                    tracker: &'a mut RichtextTracker,
+                    styles: &'a mut Vec<(StyleOp, usize)>,
+                }
+                impl RebuildOpVisitor for Extend<'_> {
+                    fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>) {
+                        self.tracker.checkout(vv);
+                        RichtextDiffCalculator::apply_crdt_op_to_tracker(
+                            self.oplog,
+                            self.tracker,
+                            self.styles,
+                            op,
+                        );
+                    }
+                }
+                let seed_vv = (!full.seed_vv.is_empty()).then_some(full.seed_vv.clone());
+                let completed = replay_container_ops_since_checked(
+                    idx,
+                    oplog,
+                    &full.covered,
+                    &target,
+                    seed_vv.as_ref(),
+                    &mut Extend {
+                        oplog,
+                        tracker: &mut full.tracker,
+                        styles: &mut full.styles,
+                    },
+                );
+                if completed {
+                    full.covered = target;
+                } else {
+                    rebuild_target = target;
+                    *cache = None;
                 }
             }
-            replay_container_ops_since(
-                idx,
-                oplog,
-                &full.covered,
-                &target,
-                &mut Extend {
-                    oplog,
-                    tracker: &mut full.tracker,
-                    styles: &mut full.styles,
-                },
-            );
-            full.covered = target;
+        }
+        if cache.is_none() {
+            FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
+            RICHTEXT_FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
+            let (tracker, styles) = Self::build_full_crdt_tracker(idx, oplog, &rebuild_target);
+            *cache = Some(Box::new(FullRichtextTracker {
+                tracker,
+                styles,
+                covered: rebuild_target,
+                seed_vv: VersionVector::default(),
+            }));
         }
     }
 
@@ -1533,8 +1614,6 @@ impl RichtextDiffCalculator {
             return;
         }
 
-        *tracker = RichtextTracker::new_empty();
-        styles.clear();
         let shallow_root_vv = oplog
             .dag
             .frontiers_to_vv(oplog.shallow_since_frontiers())
@@ -1544,6 +1623,23 @@ impl RichtextDiffCalculator {
         } else {
             vv
         };
+
+        let chunks = oplog.with_history_cache(|h| h.find_text_chunks_in_shallow_root_order(idx));
+        Self::seed_tracker_from_chunks(tracker, styles, seed_vv, |cb| {
+            for chunk in &chunks {
+                cb(chunk);
+            }
+        });
+    }
+
+    fn seed_tracker_from_chunks(
+        tracker: &mut RichtextTracker,
+        styles: &mut Vec<(StyleOp, usize)>,
+        seed_vv: &VersionVector,
+        iter_chunks: impl FnOnce(&mut dyn FnMut(&RichtextStateChunk)),
+    ) {
+        *tracker = RichtextTracker::new_empty();
+        styles.clear();
 
         #[derive(Debug, Clone, Copy)]
         struct SeedItem {
@@ -1582,67 +1678,64 @@ impl RichtextDiffCalculator {
             }
         }
 
-        let chunks = oplog.with_history_cache(|h| h.find_text_chunks_in_shallow_root_order(idx));
         let mut pos = 0;
         let mut seed_items = Vec::new();
         let mut style_id_to_index = FxHashMap::default();
-        for chunk in chunks {
-            match chunk {
-                RichtextStateChunk::Text(text) => {
-                    let id = text.id_full();
-                    let vv_end = seed_vv.get(&id.peer).copied().unwrap_or(0);
-                    if vv_end <= id.counter {
-                        continue;
-                    }
-
-                    let end = vv_end.min(id.counter + text.unicode_len() as Counter);
-                    let len = (end - id.counter) as usize;
-                    if len == 0 {
-                        continue;
-                    }
-
-                    seed_items.push(SeedItem {
-                        order: seed_items.len(),
-                        id,
-                        content: RichtextChunk::new_unknown(len as u32),
-                    });
-                    pos += len;
+        iter_chunks(&mut |chunk| match chunk {
+            RichtextStateChunk::Text(text) => {
+                let id = text.id_full();
+                let vv_end = seed_vv.get(&id.peer).copied().unwrap_or(0);
+                if vv_end <= id.counter {
+                    return;
                 }
-                RichtextStateChunk::Style { style, anchor_type } => {
-                    let id = match anchor_type {
-                        AnchorType::Start => style.id(),
-                        AnchorType::End => style.id().inc(1),
-                    };
-                    if !seed_vv.includes_id(id) {
-                        continue;
-                    }
 
-                    let style_id = if let Some(id) = style_id_to_index.get(&style.id()) {
-                        *id
-                    } else {
-                        let id = styles.len();
-                        styles.push((style.as_ref().clone(), pos));
-                        style_id_to_index.insert(style.id(), id);
-                        id
-                    };
-
-                    if anchor_type == AnchorType::End {
-                        styles[style_id].1 = pos.saturating_sub(1);
-                    }
-
-                    seed_items.push(SeedItem {
-                        order: seed_items.len(),
-                        id: IdFull::new(
-                            id.peer,
-                            id.counter,
-                            style.lamport + (id.counter - style.cnt) as u32,
-                        ),
-                        content: RichtextChunk::new_style_anchor(style_id as u32, anchor_type),
-                    });
-                    pos += 1;
+                let end = vv_end.min(id.counter + text.unicode_len() as Counter);
+                let len = (end - id.counter) as usize;
+                if len == 0 {
+                    return;
                 }
+
+                seed_items.push(SeedItem {
+                    order: seed_items.len(),
+                    id,
+                    content: RichtextChunk::new_unknown(len as u32),
+                });
+                pos += len;
             }
-        }
+            RichtextStateChunk::Style { style, anchor_type } => {
+                let id = match anchor_type {
+                    AnchorType::Start => style.id(),
+                    AnchorType::End => style.id().inc(1),
+                };
+                if !seed_vv.includes_id(id) {
+                    return;
+                }
+
+                let style_id = if let Some(id) = style_id_to_index.get(&style.id()) {
+                    *id
+                } else {
+                    let id = styles.len();
+                    styles.push((style.as_ref().clone(), pos));
+                    style_id_to_index.insert(style.id(), id);
+                    id
+                };
+
+                if *anchor_type == AnchorType::End {
+                    styles[style_id].1 = pos.saturating_sub(1);
+                }
+
+                seed_items.push(SeedItem {
+                    order: seed_items.len(),
+                    id: IdFull::new(
+                        id.peer,
+                        id.counter,
+                        style.lamport + (id.counter - style.cnt) as u32,
+                    ),
+                    content: RichtextChunk::new_style_anchor(style_id as u32, *anchor_type),
+                });
+                pos += 1;
+            }
+        });
 
         seed_items.sort_unstable_by_key(|item| (item.id.peer, item.id.counter));
         let mut seen_end_by_peer: FxHashMap<PeerID, Counter> = FxHashMap::default();
@@ -2031,6 +2124,13 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                     // Preserve correctness by replacing the visible source state with the target
                     // state reconstructed from CRDT ids. Shallow docs seed this tracker from the
                     // shallow-root state and replay only the retained suffix of history.
+                    if self.full.as_ref().is_some_and(|full| {
+                        !full.seed_vv.is_empty()
+                            && (!info.from_vv.includes_vv(&full.seed_vv)
+                                || !info.to_vv.includes_vv(&full.seed_vv))
+                    }) {
+                        self.full = None;
+                    }
                     let mut merged = info.from_vv.clone();
                     merged.merge(info.to_vv);
                     self.used_full = true;

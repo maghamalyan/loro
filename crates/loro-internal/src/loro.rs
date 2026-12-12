@@ -2551,6 +2551,105 @@ impl LoroDoc {
         });
     }
 
+    /// Prepares the retained text undo tracker by seeding directly from live
+    /// `DocState` (`RichtextState`) when the tracker is uninitialized, the
+    /// document is attached and non-shallow, and `DocState` is at `oplog.vv()`.
+    /// Falls back to full-history preparation otherwise, and extends an already
+    /// initialized tracker to `oplog.vv()`.
+    pub fn prepare_text_undo_from_state(&self, container: &ContainerID) {
+        self.with_barrier(|| {
+            let oplog = self.oplog.lock();
+            let Some(idx) = self.arena.id_to_idx(container) else {
+                return;
+            };
+            let mut state = self.state.lock();
+            let mut calculator = self.diff_calculator.lock();
+            let (_, calc) = calculator.get_or_create_calc(idx, self.arena.get_depth(idx));
+            let crate::diff_calc::ContainerDiffCalculator::Richtext(text) = calc else {
+                return;
+            };
+            if text.has_full_tracker() {
+                text.prepare_full_tracker(idx, &oplog, oplog.vv());
+                return;
+            }
+            if !self.is_detached()
+                && oplog.shallow_since_vv().is_empty()
+                && (&state.frontiers == oplog.frontiers()
+                    || oplog.dag.frontiers_to_vv(&state.frontiers).as_ref() == Some(oplog.vv()))
+            {
+                match state.store.get_container(idx) {
+                    Some(crate::state::State::RichtextState(richtext_state)) => {
+                        text.seed_full_tracker_from_state(Some(richtext_state), oplog.vv());
+                        return;
+                    }
+                    None => {
+                        text.seed_full_tracker_from_state(None, oplog.vv());
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
+            text.prepare_full_tracker(idx, &oplog, oplog.vv());
+        });
+    }
+
+    /// Incrementally advances the retained text undo tracker to `oplog.vv()`
+    /// if it is already initialized; no-op otherwise.
+    pub fn advance_text_undo_if_ready(&self, container: &ContainerID) {
+        self.with_barrier(|| {
+            let oplog = self.oplog.lock();
+            let Some(idx) = self.arena.id_to_idx(container) else {
+                return;
+            };
+            let mut calculator = self.diff_calculator.lock();
+            if let Some(crate::diff_calc::ContainerDiffCalculator::Richtext(text)) =
+                calculator.get_calc_mut(idx)
+            {
+                if text.has_full_tracker() {
+                    text.prepare_full_tracker(idx, &oplog, oplog.vv());
+                }
+            }
+        });
+    }
+
+    /// Returns whether the retained text undo tracker for `container` is initialized.
+    pub fn has_text_undo_tracker(&self, container: &ContainerID) -> bool {
+        let Some(idx) = self.arena.id_to_idx(container) else {
+            return false;
+        };
+        let calculator = self.diff_calculator.lock();
+        matches!(
+            calculator.get_calc(idx),
+            Some(crate::diff_calc::ContainerDiffCalculator::Richtext(text))
+                if text.has_full_tracker()
+        )
+    }
+
+    /// Returns whether the retained text undo tracker for `container` is currently
+    /// seeded from live `DocState` (as opposed to uninitialized or full-history).
+    pub fn text_undo_tracker_is_seeded(&self, container: &ContainerID) -> bool {
+        let Some(idx) = self.arena.id_to_idx(container) else {
+            return false;
+        };
+        let calculator = self.diff_calculator.lock();
+        matches!(
+            calculator.get_calc(idx),
+            Some(crate::diff_calc::ContainerDiffCalculator::Richtext(text))
+                if text.is_full_tracker_seeded()
+        )
+    }
+
+    /// Returns the number of full-history CRDT tracker rebuilds observed on the current thread.
+    pub fn full_tracker_rebuild_count(&self) -> u64 {
+        crate::diff_calc::FULL_TRACKER_REBUILD_COUNT.with(|c| c.get())
+    }
+
+    /// Returns the number of full-history richtext CRDT tracker rebuilds observed
+    /// on the current thread.
+    pub fn text_full_tracker_rebuild_count(&self) -> u64 {
+        crate::diff_calc::RICHTEXT_FULL_TRACKER_REBUILD_COUNT.with(|c| c.get())
+    }
+
     /// If you use checkout that switching to an old/concurrent version, the history cache will be built.
     /// You can free it by calling `free_history_cache`.
     pub fn has_history_cache(&self) -> bool {
